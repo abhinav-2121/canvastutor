@@ -18,6 +18,9 @@ export async function POST(request) {
           .filter(Boolean)
           .slice(-10)
       : [];
+    const partLabels = Array.isArray(body.partLabels)
+      ? body.partLabels.map((item) => String(item || "").trim()).filter(Boolean).slice(0, 16)
+      : [];
 
     if (!expectedAnswer || !detectedAnswer) {
       return Response.json({ isCorrect: false, reason: "Missing answer fields." }, { status: 400 });
@@ -40,17 +43,32 @@ export async function POST(request) {
           ? [
               {
                 text:
-                  'Audit intermediate working only. Do not treat it as a final answer and do not suggest next steps. Check only inherent mistakes or inaccuracies (sign swaps, algebra errors, wrong substitutions, inconsistent approach with the question). Return ONLY JSON: {"needsAttention":true|false,"feedback":"short specific issue if needed, else empty"}',
+                  [
+                    "You audit handwritten intermediate working. The student is mid-solve — they have NOT necessarily finished.",
+                    "ONLY raise the alarm for a CONCRETE INHERENT MISTAKE in what they HAVE written: a wrong sign, a bad algebra step, a wrong substitution, an arithmetic slip, an inconsistent approach.",
+                    "DO NOT flag missing steps, missing setup, missing the final answer, missing units, things they have yet to write, or things from the question they haven't transcribed. Incompleteness is NOT a mistake.",
+                    "DO NOT suggest next steps, give hints, or coach. Stay silent unless they have clearly committed an error.",
+                    "If the work so far is plausibly on a correct path (even if incomplete), set needsAttention=false and leave feedback empty.",
+                    'When you DO flag something, also return mistakePart equal to the part label (e.g. "Part 2") where the mistake lives, chosen from the provided labels. If you cannot localize it confidently, return mistakePart as empty string.',
+                    'Return ONLY JSON: {"needsAttention":true|false,"feedback":"one short specific sentence naming the concrete error, else empty","mistakePart":"Part N or empty"}',
+                  ].join(" "),
               },
               { text: `Question: ${question || "(not provided)"}` },
               { text: `Expected final answer: ${expectedAnswer}` },
-              { text: `Whole-page OCR: ${workingLatex || detectedAnswer || "(none)"}` },
+              { text: `Available part labels (use one of these for mistakePart, if any): ${partLabels.length ? partLabels.join(", ") : "(none)"}` },
+              { text: `Whole-page OCR (parts separated by newlines): ${workingLatex || detectedAnswer || "(none)"}` },
             ]
           : mode === "working_check"
           ? [
               {
                 text:
-                  'You are checking an intermediate handwritten math step. Use question and expected final answer as the objective. Return ONLY JSON: {"needsAttention":true|false,"feedback":"short tip if needed, else empty","contextEntry":"very short normalized summary of this step for memory"}. If no clear issue, set needsAttention false and keep feedback empty.',
+                  [
+                    "You audit ONE intermediate handwritten math step.",
+                    "ONLY flag a CONCRETE INHERENT MISTAKE: sign swap, algebra error, wrong substitution, arithmetic slip, contradiction with prior steps, or a step that demonstrably leads away from the expected answer.",
+                    "DO NOT flag missing steps, incompleteness, omitted setup, or anything the student simply hasn't written yet. They are still solving.",
+                    "DO NOT give hints, next steps, or stylistic feedback. Silence is the correct response when no concrete error exists.",
+                    'Return ONLY JSON: {"needsAttention":true|false,"feedback":"one short specific sentence naming the concrete error, else empty","contextEntry":"very short normalized summary of this step for memory"}',
+                  ].join(" "),
               },
               { text: `Question: ${question || "(not provided)"}` },
               { text: `Expected final answer: ${expectedAnswer}` },
@@ -143,6 +161,7 @@ export async function POST(request) {
       return Response.json({
         needsAttention: Boolean(parsed?.needsAttention),
         feedback: typeof parsed?.feedback === "string" ? parsed.feedback : "",
+        mistakePart: typeof parsed?.mistakePart === "string" ? parsed.mistakePart : "",
       });
     }
 

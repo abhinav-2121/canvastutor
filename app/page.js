@@ -77,6 +77,127 @@ function RailButton({ active, onClick, icon, tooltip, badge, pulse, uiTheme }) {
   );
 }
 
+// AI feedback overlay layer. Renders floating cards (with optional arrows
+// to scene-space targets) over the canvas. Keeps the card sized to its
+// content so feedback is fully visible and never bleeds off-screen.
+function AiFeedbackLayer({ cards, viewport, railWidth, isDarkMode, onDismiss }) {
+  if (!cards?.length) return null;
+  const viewportWidth = typeof window === "undefined" ? 1280 : window.innerWidth;
+  const viewportHeight = typeof window === "undefined" ? 720 : window.innerHeight;
+  const canvasRight = viewportWidth - railWidth;
+  const cardMaxWidth = Math.min(380, Math.max(260, canvasRight * 0.32));
+  const margin = 18;
+  const topOffset = 92; // leave room for the question card banner
+
+  return (
+    <div style={{ position: "fixed", inset: 0, right: railWidth, pointerEvents: "none", zIndex: 25 }}>
+      {cards.map((card, index) => {
+        const screenLeft = canvasRight - cardMaxWidth - margin;
+        const screenTop = topOffset + index * 16;
+        const isWarn = card.kind === "warn";
+
+        // Compute target point in screen space (centre of target rect)
+        let arrowPath = null;
+        if (card.targetSceneRect) {
+          const zoom = Math.max(0.05, viewport.zoom || 1);
+          const scrollX = viewport.scrollX || 0;
+          const scrollY = viewport.scrollY || 0;
+          const tx = ((card.targetSceneRect.minX + card.targetSceneRect.maxX) / 2 + scrollX) * zoom;
+          const ty = ((card.targetSceneRect.minY + card.targetSceneRect.maxY) / 2 + scrollY) * zoom;
+          // Clamp to visible canvas area so the arrow head stays on screen.
+          const clampedTx = Math.max(8, Math.min(canvasRight - 8, tx));
+          const clampedTy = Math.max(8, Math.min(viewportHeight - 8, ty));
+          // Arrow start: bottom-left corner area of the card
+          const sx = screenLeft + 18;
+          const sy = screenTop + 70;
+          arrowPath = { sx, sy, tx: clampedTx, ty: clampedTy };
+        }
+
+        return (
+          <div key={card.id}>
+            {arrowPath && (
+              <svg
+                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
+                aria-hidden
+              >
+                <defs>
+                  <marker id={`arrowhead-${card.id}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" orient="auto">
+                    <path d="M0,0 L10,5 L0,10 z" fill={isWarn ? "#f59e0b" : "#10b981"} />
+                  </marker>
+                </defs>
+                <path
+                  d={`M ${arrowPath.sx} ${arrowPath.sy} Q ${(arrowPath.sx + arrowPath.tx) / 2} ${arrowPath.sy + (arrowPath.ty - arrowPath.sy) * 0.15}, ${arrowPath.tx} ${arrowPath.ty}`}
+                  stroke={isWarn ? "#f59e0b" : "#10b981"}
+                  strokeWidth="2"
+                  strokeDasharray="6 4"
+                  fill="none"
+                  opacity="0.85"
+                  markerEnd={`url(#arrowhead-${card.id})`}
+                  style={{ animation: "fadeUp 0.32s ease both" }}
+                />
+                <circle cx={arrowPath.tx} cy={arrowPath.ty} r="14" fill="none" stroke={isWarn ? "#f59e0b" : "#10b981"} strokeWidth="1.5" opacity="0.6" />
+              </svg>
+            )}
+            <div
+              className="anim-slide-down"
+              style={{
+                position: "absolute",
+                left: screenLeft,
+                top: screenTop,
+                width: cardMaxWidth,
+                maxHeight: `min(60vh, ${viewportHeight - topOffset - 24}px)`,
+                overflowY: "auto",
+                pointerEvents: "auto",
+                background: isWarn
+                  ? (isDarkMode ? "linear-gradient(135deg, rgba(58,38,12,0.97), rgba(48,30,8,0.97))" : "linear-gradient(135deg, rgba(255,251,243,0.98), rgba(254,243,224,0.98))")
+                  : (isDarkMode ? "linear-gradient(135deg, rgba(14,40,28,0.97), rgba(10,32,22,0.97))" : "linear-gradient(135deg, rgba(240,253,244,0.98), rgba(225,247,233,0.98))"),
+                color: isWarn
+                  ? (isDarkMode ? "#f4d28a" : "#7c4a05")
+                  : (isDarkMode ? "#9ae5be" : "#0f5132"),
+                border: `1px solid ${isWarn ? (isDarkMode ? "#5b4222" : "#facc15") : (isDarkMode ? "#1f5239" : "#86efac")}`,
+                borderRadius: 14,
+                padding: "12px 14px 12px 14px",
+                fontFamily: "inherit",
+                fontSize: 13,
+                lineHeight: 1.55,
+                boxShadow: isDarkMode
+                  ? "0 10px 28px rgba(0,0,0,0.55)"
+                  : "0 8px 24px rgba(40,40,30,0.14)",
+                backdropFilter: "blur(10px)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                <span style={{ fontSize: 14 }}>{isWarn ? "âš " : "âœ"}</span>
+                <span style={{
+                  fontSize: 9, fontWeight: 700, letterSpacing: "0.14em", textTransform: "uppercase",
+                  fontFamily: "IBM Plex Mono, monospace", opacity: 0.85,
+                }}>
+                  {isWarn ? "Check this step" : "Looks right"}
+                </span>
+                <button
+                  onClick={() => onDismiss?.(card.id)}
+                  style={{
+                    marginLeft: "auto", width: 22, height: 22, borderRadius: 6,
+                    background: "transparent", border: "none", cursor: "pointer",
+                    color: "currentColor", opacity: 0.55,
+                    display: "grid", placeItems: "center",
+                  }}
+                  title="Dismiss"
+                >
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                    <path d="M18 6L6 18M6 6l12 12"/>
+                  </svg>
+                </button>
+              </div>
+              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{card.message}</p>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // â"€â"€â"€ Helper: pure math utilities (all unchanged) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
 function toComparableMathString(input) {
   if (!input) return "";
@@ -193,6 +314,20 @@ function remapColorForLightMode(color, role = "stroke") {
   return rgbToHex(mixRgb(rgb, { r: 255, g: 253, b: 250 }, 0.12));
 }
 
+// Returns true if the stroke color would be invisible / too low-contrast on
+// the current canvas background. We use this to intercept colors coming
+// from Excalidraw's built-in color picker (which is not theme aware) and
+// flip them to a readable shade.
+function strokeNeedsThemeFlip(color, darkMode) {
+  if (!color || color === "transparent") return false;
+  const rgb = parseHexColor(color);
+  if (!rgb) return false;
+  const luminance = getLuminance(rgb);
+  if (darkMode && luminance < 0.35) return true;
+  if (!darkMode && luminance > 0.7) return true;
+  return false;
+}
+
 function remapSceneElementForTheme(element, darkMode) {
   if (!element || element.isDeleted) return element;
   const customData = element.customData || {};
@@ -294,23 +429,6 @@ function getClusterTrackingKey(elements) {
   const centerY = (bounds.minY + bounds.maxY) / 2;
   const bucketSize = 220;
   return `${Math.round(centerX / bucketSize)}:${Math.round(centerY / bucketSize)}`;
-}
-
-function sceneRectIntersects(a, b, margin = 0) {
-  return !(a.maxX < b.minX - margin || a.minX > b.maxX + margin ||
-           a.maxY < b.minY - margin || a.minY > b.maxY + margin);
-}
-
-function getVisibleSceneRect(appState) {
-  const zoom = Math.max(0.05, Number(appState?.zoom?.value) || 1);
-  const width = typeof window === "undefined" ? 1280 : window.innerWidth;
-  const height = typeof window === "undefined" ? 720 : window.innerHeight;
-  return {
-    minX: 0 / zoom - (appState?.scrollX || 0),
-    minY: 0 / zoom - (appState?.scrollY || 0),
-    maxX: width / zoom - (appState?.scrollX || 0),
-    maxY: height / zoom - (appState?.scrollY || 0),
-  };
 }
 
 function isAiAuditNoteElement(element) {
@@ -758,6 +876,14 @@ export default function Home() {
   const [isDarkMode, setIsDarkMode] = useState(false);
   const [isCanvasReady, setIsCanvasReady] = useState(false);
 
+  // Floating AI feedback cards (rendered as a React overlay on top of the
+  // canvas instead of inserted as Excalidraw text elements).
+  const [aiFeedbackOverlays, setAiFeedbackOverlays] = useState([]);
+  // Tracks the canvas viewport (scrollX, scrollY, zoom) so overlays and the
+  // arrows pointing to scene-space targets stay anchored when the user pans
+  // or zooms.
+  const [canvasViewport, setCanvasViewport] = useState({ scrollX: 0, scrollY: 0, zoom: 1 });
+
   // â"€â"€ Refs (all preserved) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
   const dragStateRef = useRef(null);
   const isApplyingAutoEraseRef = useRef(false);
@@ -868,61 +994,57 @@ export default function Home() {
   }
 
   // â"€â"€ API: AI audit â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
-  async function runFullPeriodicAudit(wholePageOcrText) {
+  async function runFullPeriodicAudit(wholePageOcrText, partLabels = []) {
     const response = await fetch("/api/answer-check", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode:"full_audit", question, expectedAnswer:finalAnswer, detectedAnswer:wholePageOcrText, workingLatex:wholePageOcrText, workingContext:[] }),
+      body: JSON.stringify({
+        mode: "full_audit",
+        question,
+        expectedAnswer: finalAnswer,
+        detectedAnswer: wholePageOcrText,
+        workingLatex: wholePageOcrText,
+        workingContext: [],
+        partLabels,
+      }),
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data?.error || "Full audit failed.");
-    return { needsAttention: Boolean(data?.needsAttention), feedback: String(data?.feedback||"").trim() };
+    return {
+      needsAttention: Boolean(data?.needsAttention),
+      feedback: String(data?.feedback||"").trim(),
+      mistakePart: typeof data?.mistakePart === "string" ? data.mistakePart.trim() : "",
+    };
   }
 
-  async function addAiNoteToCanvas(message, kind = "ok") {
-    const api = excalidrawApiRef.current;
-    if (!api || !message?.trim()) return;
-
-    // Push to AI notes log (new)
+  // Push an AI feedback bubble onto the screen. `targetSceneRect`, if
+  // provided, is the bounding box (in Excalidraw scene coordinates) of the
+  // section of work the feedback refers to — used to draw an arrow from the
+  // card to that area. Pass null for global feedback (no arrow).
+  function pushAiFeedback(message, kind = "ok", targetSceneRect = null) {
+    if (!message?.trim()) return;
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setAiNotes(prev => [
-      { id: Date.now(), kind, message, time: formatTime(new Date()) },
+      { id, kind, message, time: formatTime(new Date()) },
       ...prev,
     ].slice(0, 30));
-
-    const { convertToExcalidrawElements } = await import("@excalidraw/excalidraw");
-    const appState = api.getAppState();
-    const visible = getVisibleSceneRect(appState);
-    const liveElements = api.getSceneElements().filter(el=>!el.isDeleted);
-    const visibleElementRects = liveElements
-      .filter(el=>!el.customData?.aiAuditNote)
-      .map(getElementRect)
-      .filter(rect=>sceneRectIntersects(rect, visible, 40));
-    const noteWidth = Math.min(420, Math.max(260, (visible.maxX-visible.minX)*0.28));
-    const fontSize = Math.max(16, Math.min(24, Math.round((visible.maxX-visible.minX)/58)));
-    const estimatedHeight = Math.max(52, Math.ceil(message.length/34)*fontSize*1.45);
-    const candidates = [
-      { x: visible.maxX-noteWidth-42, y: visible.minY+82 },
-      { x: visible.minX+42, y: visible.minY+82 },
-      { x: visible.maxX-noteWidth-42, y: visible.maxY-estimatedHeight-86 },
-      { x: visible.minX+42, y: visible.maxY-estimatedHeight-86 },
-    ];
-    const chosen = candidates.find(c => {
-      const rect = { minX:c.x, minY:c.y, maxX:c.x+noteWidth, maxY:c.y+estimatedHeight };
-      return !visibleElementRects.some(er=>sceneRectIntersects(rect, er, 32));
-    }) || candidates[0];
-    const text = kind === "ok" ? `AI check: ${message}` : `AI note: ${message}`;
-    const [note] = convertToExcalidrawElements([{
-      type:"text", x:chosen.x, y:chosen.y, text, fontSize, fontFamily:1,
-      strokeColor: kind==="warn"
-        ? (isDarkMode ? "#f4ca87" : "#b45309")
-        : (isDarkMode ? "#7ee0b6" : "#047857"),
-      backgroundColor:"transparent", width:noteWidth,
-    }]);
-    api.updateScene({
-      elements: [...api.getSceneElements(), { ...note, customData: { ...(note.customData||{}), aiAuditNote:true } }],
-      appState: { ...appState, selectedElementIds: note?.id ? { [note.id]:true } : appState.selectedElementIds },
+    setAiFeedbackOverlays(prev => {
+      // Replace any older overlay of the same kind so we don't pile up
+      // duplicate "everything good" cards. Keep at most 2 overlays on
+      // screen at a time (newest first).
+      const filtered = kind === "ok"
+        ? prev.filter(card => card.kind !== "ok")
+        : prev;
+      return [
+        { id, kind, message, targetSceneRect, createdAt: Date.now() },
+        ...filtered,
+      ].slice(0, 2);
     });
-    setVisionStatusWithPriority("AI note added to the canvas.");
+    setVisionStatusWithPriority(kind === "warn" ? "AI flagged a possible issue." : "AI check complete.");
+  }
+
+  function dismissAiFeedback(id) {
+    setAiFeedbackOverlays(prev => prev.filter(card => card.id !== id));
   }
 
   async function runTimedWholePageAudit() {
@@ -942,7 +1064,18 @@ export default function Home() {
       const mergedClusters = mergeNearbyClusters(initialClusters, elements, appState);
       const { significantClusters: clusters } = partitionClustersByStandaloneTiny(mergedClusters, elements);
       const dataUrls = [];
-      for (const clusterElements of clusters) {
+      // Build a map from Part label -> scene bounding box so the AI can
+      // point at a specific region and we can render an arrow.
+      const partBoundsByLabel = new Map();
+      const partLabels = [];
+      for (let i = 0; i < clusters.length; i++) {
+        const clusterElements = clusters[i];
+        const partLabel = `Part ${i + 1}`;
+        const bounds = getElementBounds(clusterElements);
+        if (bounds) {
+          partBoundsByLabel.set(partLabel, bounds);
+          partLabels.push(partLabel);
+        }
         const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         dataUrls.push(await prepareOcrImageDataUrl(blob, 1024));
       }
@@ -957,15 +1090,30 @@ export default function Home() {
       const wholeText = Array.isArray(ocrData.parts)
         ? ocrData.parts.map(p=>`${p?.id||""}: ${(p?.latex||"").trim()}`.trim()).filter(Boolean).join("\n")
         : String(ocrData?.latex||"").trim();
-      if (!wholeText) { workingContextRef.current=[]; setWorkingContextEntries([]); await addAiNoteToCanvas("Everything good so far.","ok"); return; }
+      if (!wholeText) {
+        workingContextRef.current=[];
+        setWorkingContextEntries([]);
+        return;
+      }
       workingContextRef.current = [wholeText];
       setWorkingContextEntries([wholeText]);
-      const audit = await runFullPeriodicAudit(wholeText);
-      if (audit.needsAttention && audit.feedback) await addAiNoteToCanvas(audit.feedback,"warn");
-      else await addAiNoteToCanvas("Everything good so far.","ok");
+      const audit = await runFullPeriodicAudit(wholeText, partLabels);
+      if (audit.needsAttention && audit.feedback) {
+        const targetBounds = audit.mistakePart && partBoundsByLabel.get(audit.mistakePart);
+        const targetRect = targetBounds ? {
+          minX: targetBounds.minX,
+          minY: targetBounds.minY,
+          maxX: targetBounds.maxX,
+          maxY: targetBounds.maxY,
+        } : null;
+        pushAiFeedback(audit.feedback, "warn", targetRect);
+      }
+      // No "everything good" card — the user explicitly asked us to
+      // suppress non-actionable feedback. The debug rail still shows
+      // status if they want it.
     } catch (error) {
       console.error(error);
-      await addAiNoteToCanvas("Timed audit failed.","warn");
+      pushLog("Timed audit failed: " + (error?.message || error));
     } finally {
       periodicStrokeCounterRef.current = 0;
       isFullAuditRunningRef.current = false;
@@ -1221,7 +1369,8 @@ export default function Home() {
       }
       if (result.needsAttention && result.feedback) {
         setVisionStatusWithPriority("Potential issue found in your previous step.");
-        await addAiNoteToCanvas(result.feedback, "warn");
+        const clusterBounds = getElementBounds(clusterElements);
+        pushAiFeedback(result.feedback, "warn", clusterBounds ? { ...clusterBounds } : null);
         setPeriodicStatus("Issue found in previous section.");
       } else {
         setVisionStatusWithPriority("Previous step added to context.");
@@ -1315,6 +1464,44 @@ export default function Home() {
 
   function handleSceneChange(sceneElements) {
     if (isApplyingAutoEraseRef.current || !excalidrawApiRef.current) return;
+
+    // Normalize stroke colors so dark strokes in dark mode (and very light
+    // strokes in light mode) get auto-flipped to a readable shade. This
+    // catches the case where Excalidraw's color picker hands the user a
+    // theme-naive color like "#1e1e1e" while they are drawing on a dark
+    // canvas.
+    const api = excalidrawApiRef.current;
+    let flipPatch = null;
+    for (const el of sceneElements) {
+      if (el.isDeleted || isAiAuditNoteElement(el)) continue;
+      if (el.customData?.themeNormalized === (isDarkMode ? "dark" : "light")) continue;
+      if (!strokeNeedsThemeFlip(el.strokeColor, isDarkMode)) continue;
+      const flipped = isDarkMode
+        ? remapColorForDarkMode(el.strokeColor, "stroke")
+        : remapColorForLightMode(el.strokeColor, "stroke");
+      if (!flipPatch) flipPatch = new Map();
+      flipPatch.set(el.id, flipped);
+    }
+    if (flipPatch && flipPatch.size > 0) {
+      const next = sceneElements.map(el => flipPatch.has(el.id)
+        ? { ...el, strokeColor: flipPatch.get(el.id), customData: { ...(el.customData || {}), themeNormalized: isDarkMode ? "dark" : "light" } }
+        : el);
+      api.updateScene({ elements: next, captureUpdate: "NEVER" });
+      sceneElements = next;
+    }
+
+    // Also keep the active stroke color in sync with the theme — if the
+    // user picks a dark color from Excalidraw's picker while in dark mode,
+    // flip the active color too so the NEXT stroke is light.
+    const appState = api.getAppState?.();
+    const activeStroke = appState?.currentItemStrokeColor;
+    if (activeStroke && strokeNeedsThemeFlip(activeStroke, isDarkMode)) {
+      const flipped = isDarkMode
+        ? remapColorForDarkMode(activeStroke, "stroke")
+        : remapColorForLightMode(activeStroke, "stroke");
+      api.updateScene({ appState: { currentItemStrokeColor: flipped }, captureUpdate: "NEVER" });
+    }
+
     const liveElements = sceneElements.filter(el=>!el.isDeleted && !isAiAuditNoteElement(el));
     const liveFreedrawIds = new Set(liveElements.filter(el=>el.type==="freedraw").map(el=>el.id));
     const previousFreedrawIds = previousLiveFreedrawIdsRef.current;
@@ -1418,30 +1605,26 @@ export default function Home() {
           --button-gray-3: ${isDarkMode ? "#404040" : "#dcdcda"};
           --text-primary-color: ${isDarkMode ? "#f0f0f0" : "#1c1917"};
         }
-        .excalidraw .FixedSideContainer_side_top,
-        .excalidraw .layer-ui__wrapper__top-center {
+        /* Anchor the entire top container to the bottom of the viewport and
+           keep its grid cells aligned to the bottom so adding the
+           selected-shape style panel on the left never pushes the centre
+           toolbar upward. */
+        .excalidraw .FixedSideContainer_side_top {
           top: auto !important;
           bottom: 18px !important;
-          display: flex !important;
+        }
+        .excalidraw .App-menu_top {
+          align-items: end !important;
+        }
+        .excalidraw .App-menu_top__left {
           flex-direction: column-reverse !important;
-          align-items: center !important;
-          gap: 6px !important;
+          justify-content: flex-end !important;
         }
         .excalidraw .App-toolbar {
-          top: auto !important;
-          bottom: 0 !important;
           position: relative !important;
         }
-        .excalidraw .App-menu_top,
-        .excalidraw .layer-ui__wrapper__top-left,
-        .excalidraw .layer-ui__wrapper__top-right {
-          top: auto !important;
-          bottom: 18px !important;
-        }
         .excalidraw .App-menu_top .dropdown-menu,
-        .excalidraw .layer-ui__wrapper__top-left .dropdown-menu,
-        .excalidraw .App-menu_top .dropdown-menu-container,
-        .excalidraw .layer-ui__wrapper__top-left .dropdown-menu-container {
+        .excalidraw .App-menu_top .dropdown-menu-container {
           top: auto !important;
           bottom: calc(100% + 10px) !important;
         }
@@ -1539,6 +1722,15 @@ export default function Home() {
         </div>
       ))}
 
+      {/* â"€â"€ AI feedback overlays (floating cards with optional arrows) â"€â"€ */}
+      <AiFeedbackLayer
+        cards={aiFeedbackOverlays}
+        viewport={canvasViewport}
+        railWidth={RAIL_WIDTH}
+        isDarkMode={isDarkMode}
+        onDismiss={dismissAiFeedback}
+      />
+
       {/* â"€â"€ Full-screen canvas â"€â"€ */}
       <section style={{
         position:"absolute", inset:0, right:RAIL_WIDTH, zIndex:0,
@@ -1563,6 +1755,15 @@ export default function Home() {
           }}
           onChange={(elements, appState) => {
             handleSceneChange(elements);
+            // Keep viewport state in sync so overlay arrows track the canvas.
+            const nextZoom = appState.zoom?.value ?? 1;
+            const nextScrollX = appState.scrollX ?? 0;
+            const nextScrollY = appState.scrollY ?? 0;
+            setCanvasViewport(prev => (
+              prev.zoom === nextZoom && prev.scrollX === nextScrollX && prev.scrollY === nextScrollY
+                ? prev
+                : { zoom: nextZoom, scrollX: nextScrollX, scrollY: nextScrollY }
+            ));
             if (applyStrokeOnNextChange.current) {
               applyStrokeOnNextChange.current = false;
               const targetStroke = isDarkMode ? "#ffffff" : "#1e1e1e";

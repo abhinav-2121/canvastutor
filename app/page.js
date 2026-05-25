@@ -210,173 +210,6 @@ function toComparableMathString(input) {
     .replace(/[^a-z0-9+\-*/=.^]/g, "");
 }
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
-
-function parseHexColor(color) {
-  if (!color || typeof color !== "string") return null;
-  const raw = color.trim().toLowerCase();
-  if (raw === "transparent") return null;
-  const hex = raw.startsWith("#") ? raw.slice(1) : raw;
-  if (!/^[0-9a-f]{3}$|^[0-9a-f]{6}$/.test(hex)) return null;
-  if (hex.length === 3) {
-    return {
-      r: parseInt(hex[0] + hex[0], 16),
-      g: parseInt(hex[1] + hex[1], 16),
-      b: parseInt(hex[2] + hex[2], 16),
-    };
-  }
-  return {
-    r: parseInt(hex.slice(0, 2), 16),
-    g: parseInt(hex.slice(2, 4), 16),
-    b: parseInt(hex.slice(4, 6), 16),
-  };
-}
-
-function rgbToHex({ r, g, b }) {
-  const toChannel = (value) => clamp(Math.round(value), 0, 255).toString(16).padStart(2, "0");
-  return `#${toChannel(r)}${toChannel(g)}${toChannel(b)}`;
-}
-
-function mixRgb(source, target, amount) {
-  return {
-    r: source.r + (target.r - source.r) * amount,
-    g: source.g + (target.g - source.g) * amount,
-    b: source.b + (target.b - source.b) * amount,
-  };
-}
-
-function getLuminance(rgb) {
-  const channel = (value) => {
-    const normalized = value / 255;
-    return normalized <= 0.04045
-      ? normalized / 12.92
-      : ((normalized + 0.055) / 1.055) ** 2.4;
-  };
-  const r = channel(rgb.r);
-  const g = channel(rgb.g);
-  const b = channel(rgb.b);
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function remapColorForDarkMode(color, role = "stroke") {
-  if (!color || color === "transparent") return color;
-  const normalized = String(color).trim().toLowerCase();
-  const preset = {
-    "#000000": role === "fill" ? "#2e2e2e" : "#ffffff",
-    "#1e1e1e": role === "fill" ? "#333333" : "#ffffff",
-    "#1c1917": role === "fill" ? "#333333" : "#ffffff",
-    "#111827": role === "fill" ? "#2c2c2c" : "#ffffff",
-    "#ffffff": role === "fill" ? "#3d3d3d" : "#f0f0f0",
-    "#fff":    role === "fill" ? "#3d3d3d" : "#f0f0f0",
-  };
-  if (preset[normalized]) return preset[normalized];
-
-  const rgb = parseHexColor(normalized);
-  if (!rgb) return color;
-  const luminance = getLuminance(rgb);
-
-  if (role === "stroke") {
-    const liftAmount = luminance < 0.25 ? 0.95 : luminance < 0.5 ? 0.75 : 0.35;
-    return rgbToHex(mixRgb(rgb, { r: 255, g: 255, b: 255 }, liftAmount));
-  }
-
-  if (luminance > 0.82) return rgbToHex(mixRgb(rgb, { r: 48, g: 48, b: 48 }, 0.76));
-  if (luminance > 0.55) return rgbToHex(mixRgb(rgb, { r: 44, g: 44, b: 44 }, 0.56));
-  if (luminance < 0.13) return rgbToHex(mixRgb(rgb, { r: 56, g: 56, b: 56 }, 0.45));
-  return rgbToHex(mixRgb(rgb, { r: 52, g: 52, b: 52 }, 0.32));
-}
-
-function remapColorForLightMode(color, role = "stroke") {
-  if (!color || color === "transparent") return color;
-  const normalized = String(color).trim().toLowerCase();
-  const preset = {
-    "#ffffff": role === "fill" ? "#f0f0ee" : "#1e1e1e",
-    "#f0f0f0": role === "fill" ? "#f5f2ee" : "#1e1e1e",
-    "#d8d8d8": role === "fill" ? "#eeeae4" : "#1c1917",
-    "#d2d2d2": role === "fill" ? "#eeeae4" : "#1c1917",
-  };
-  if (preset[normalized]) return preset[normalized];
-
-  const rgb = parseHexColor(normalized);
-  if (!rgb) return color;
-  const luminance = getLuminance(rgb);
-
-  if (role === "stroke") {
-    if (luminance > 0.82) return rgbToHex(mixRgb(rgb, { r: 38, g: 32, b: 26 }, 0.78));
-    if (luminance > 0.62) return rgbToHex(mixRgb(rgb, { r: 46, g: 38, b: 30 }, 0.55));
-    return rgbToHex(mixRgb(rgb, { r: 28, g: 24, b: 20 }, 0.18));
-  }
-
-  if (luminance < 0.12) return rgbToHex(mixRgb(rgb, { r: 245, g: 242, b: 238 }, 0.7));
-  if (luminance < 0.25) return rgbToHex(mixRgb(rgb, { r: 238, g: 234, b: 228 }, 0.48));
-  return rgbToHex(mixRgb(rgb, { r: 255, g: 253, b: 250 }, 0.12));
-}
-
-// Returns true if the stroke color would be invisible / too low-contrast on
-// the current canvas background. We use this to intercept colors coming
-// from Excalidraw's built-in color picker (which is not theme aware) and
-// flip them to a readable shade.
-function strokeNeedsThemeFlip(color, darkMode) {
-  if (!color || color === "transparent") return false;
-  const rgb = parseHexColor(color);
-  if (!rgb) return false;
-  const luminance = getLuminance(rgb);
-  if (darkMode && luminance < 0.35) return true;
-  if (!darkMode && luminance > 0.7) return true;
-  return false;
-}
-
-function remapSceneElementForTheme(element, darkMode) {
-  if (!element || element.isDeleted) return element;
-  const customData = element.customData || {};
-  const themeMemory = customData.themeMemory || {};
-  const hasThemeMemory = Boolean(themeMemory.lightStroke || themeMemory.lightBackground || themeMemory.darkStroke || themeMemory.darkBackground);
-  if (!darkMode && !hasThemeMemory) {
-    const newLightStroke = remapColorForLightMode(element.strokeColor, "stroke");
-    const newLightBg = element.backgroundColor === "transparent"
-      ? "transparent"
-      : remapColorForLightMode(element.backgroundColor, "fill");
-    return {
-      ...element,
-      strokeColor: newLightStroke,
-      backgroundColor: newLightBg,
-      customData: {
-        ...customData,
-        themeMemory: {
-          lightStroke: newLightStroke,
-          lightBackground: newLightBg,
-          darkStroke: element.strokeColor,
-          darkBackground: element.backgroundColor,
-        },
-      },
-    };
-  }
-  const lightStroke = themeMemory.lightStroke || element.strokeColor;
-  const lightBackground = themeMemory.lightBackground || element.backgroundColor;
-  const darkStroke = themeMemory.darkStroke || remapColorForDarkMode(lightStroke, "stroke");
-  const darkBackground = themeMemory.darkBackground || remapColorForDarkMode(lightBackground, "fill");
-  const nextStrokeColor = darkMode ? darkStroke : lightStroke;
-  const nextBackgroundColor = lightBackground === "transparent"
-    ? "transparent"
-    : (darkMode ? darkBackground : lightBackground);
-  return {
-    ...element,
-    strokeColor: nextStrokeColor,
-    backgroundColor: nextBackgroundColor,
-    customData: {
-      ...customData,
-      themeMemory: {
-        lightStroke,
-        lightBackground,
-        darkStroke,
-        darkBackground,
-      },
-    },
-  };
-}
-
 async function blobToDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -909,10 +742,7 @@ export default function Home() {
   const isFullAuditRunningRef = useRef(false);
   const eraseEffectIdRef = useRef(1);
   const excalidrawApiRef = useRef(null);
-  const lastAppliedThemeModeRef = useRef(false);
-  const pendingThemeSwitchRef = useRef(null);
   const canvasGridRef = useRef(null);
-  const applyStrokeOnNextChange = useRef(false);
   const chatEndRef = useRef(null);
 
   const uiTheme = isDarkMode ? DARK_THEME : LIGHT_THEME;
@@ -944,27 +774,13 @@ export default function Home() {
   }
 
   useEffect(() => {
-    if (localStorage.getItem("aiTutorDarkMode") === "1") {
-      applyStrokeOnNextChange.current = true;
-      setIsDarkMode(true);
-    }
+    if (localStorage.getItem("aiTutorDarkMode") === "1") setIsDarkMode(true);
     if (localStorage.getItem("aiTutorGridlines") === "1") setShowGridlines(true);
   }, []);
 
   useEffect(() => {
     window.localStorage.setItem("aiTutorDarkMode", isDarkMode ? "1" : "0");
   }, [isDarkMode]);
-
-  useEffect(() => {
-    const api = excalidrawApiRef.current;
-    if (!api) return;
-    const strokeColor = pendingThemeSwitchRef.current?.currentItemStrokeColor
-      ?? (isDarkMode ? "#ffffff" : "#1e1e1e");
-    api.updateScene({
-      appState: { currentItemStrokeColor: strokeColor },
-      captureUpdate: "NEVER",
-    });
-  }, [isDarkMode, isCanvasReady]);
 
   useEffect(() => {
     window.localStorage.setItem("aiTutorGridlines", showGridlines ? "1" : "0");
@@ -1076,7 +892,7 @@ export default function Home() {
           partBoundsByLabel.set(partLabel, bounds);
           partLabels.push(partLabel);
         }
-        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         dataUrls.push(await prepareOcrImageDataUrl(blob, 1024));
       }
       if (!dataUrls.length) return;
@@ -1184,7 +1000,7 @@ export default function Home() {
         });
         if (candidateElements.length === 0) { setVisionStatusWithPriority("Rectangle contained no detectable answer content.","rectangle"); return; }
         const appState = api.getAppState();
-        const answerBlob = await exportToBlob({ elements:candidateElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const answerBlob = await exportToBlob({ elements:candidateElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         const answerImage = await prepareOcrImageDataUrl(answerBlob, 1024);
         setOcrDebugImages([answerImage]); setOcrIgnoredImages([]); setOcrCombinedImage(answerImage);
         setVisionStatusWithPriority("Sending boxed work to OCR...","rectangle");
@@ -1336,7 +1152,7 @@ export default function Home() {
     try {
       const { exportToBlob } = await import("@excalidraw/excalidraw");
       const appState = api.getAppState();
-      const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+      const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
       const image = await prepareOcrImageDataUrl(blob, 1024);
       const response = await fetch("/api/vision-ocr", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ image, segmented:false, partCount:1 }) });
       const data = await response.json();
@@ -1430,7 +1246,7 @@ export default function Home() {
       for (const clusterElements of clusters) {
         const clusterBounds = getElementBounds(clusterElements);
         if (!clusterBounds) continue;
-        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         const contentWidth = Math.max(1, Math.ceil(clusterBounds.maxX-clusterBounds.minX));
         const contentHeight = Math.max(1, Math.ceil(clusterBounds.maxY-clusterBounds.minY));
         const maxSize = Math.max(contentWidth,contentHeight) > 760 ? 1024 : 768;
@@ -1438,7 +1254,7 @@ export default function Home() {
       }
       const ignoredDataUrls = [];
       for (const ignoredCluster of ignoredClusters) {
-        const blob = await exportToBlob({ elements:ignoredCluster, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff"}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:ignoredCluster, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         ignoredDataUrls.push(await prepareOcrImageDataUrl(blob, 512));
       }
       if (dataUrls.length === 0) { setVisionStatus("Nothing readable on the canvas."); return; }
@@ -1464,42 +1280,40 @@ export default function Home() {
 
   function handleSceneChange(sceneElements) {
     if (isApplyingAutoEraseRef.current || !excalidrawApiRef.current) return;
-
-    // Normalize stroke colors so dark strokes in dark mode (and very light
-    // strokes in light mode) get auto-flipped to a readable shade. This
-    // catches the case where Excalidraw's color picker hands the user a
-    // theme-naive color like "#1e1e1e" while they are drawing on a dark
-    // canvas.
     const api = excalidrawApiRef.current;
-    let flipPatch = null;
+
+    // One-time migration: any element that carries a themeMemory.lightStroke
+    // from a previous (buggy) theme-toggle pass had its strokeColor force-
+    // converted to a value that fights Excalidraw's built-in dark-mode
+    // invert filter. Restore the original light-mode color so the filter
+    // can render it correctly. Strokes are otherwise left alone — dark
+    // mode is purely a display concern handled by Excalidraw's CSS.
+    let restorePatch = null;
     for (const el of sceneElements) {
-      if (el.isDeleted || isAiAuditNoteElement(el)) continue;
-      if (el.customData?.themeNormalized === (isDarkMode ? "dark" : "light")) continue;
-      if (!strokeNeedsThemeFlip(el.strokeColor, isDarkMode)) continue;
-      const flipped = isDarkMode
-        ? remapColorForDarkMode(el.strokeColor, "stroke")
-        : remapColorForLightMode(el.strokeColor, "stroke");
-      if (!flipPatch) flipPatch = new Map();
-      flipPatch.set(el.id, flipped);
+      if (el.isDeleted) continue;
+      const memory = el.customData?.themeMemory;
+      if (!memory?.lightStroke) continue;
+      if (el.strokeColor === memory.lightStroke && (el.backgroundColor === memory.lightBackground || !memory.lightBackground)) continue;
+      if (!restorePatch) restorePatch = new Map();
+      restorePatch.set(el.id, {
+        strokeColor: memory.lightStroke,
+        backgroundColor: memory.lightBackground || el.backgroundColor,
+      });
     }
-    if (flipPatch && flipPatch.size > 0) {
-      const next = sceneElements.map(el => flipPatch.has(el.id)
-        ? { ...el, strokeColor: flipPatch.get(el.id), customData: { ...(el.customData || {}), themeNormalized: isDarkMode ? "dark" : "light" } }
-        : el);
+    if (restorePatch && restorePatch.size > 0) {
+      const next = sceneElements.map(el => {
+        const fix = restorePatch.get(el.id);
+        if (!fix) return el;
+        const { themeMemory, themeNormalized, ...restCustom } = el.customData || {};
+        return {
+          ...el,
+          strokeColor: fix.strokeColor,
+          backgroundColor: fix.backgroundColor,
+          customData: Object.keys(restCustom).length ? restCustom : undefined,
+        };
+      });
       api.updateScene({ elements: next, captureUpdate: "NEVER" });
       sceneElements = next;
-    }
-
-    // Also keep the active stroke color in sync with the theme — if the
-    // user picks a dark color from Excalidraw's picker while in dark mode,
-    // flip the active color too so the NEXT stroke is light.
-    const appState = api.getAppState?.();
-    const activeStroke = appState?.currentItemStrokeColor;
-    if (activeStroke && strokeNeedsThemeFlip(activeStroke, isDarkMode)) {
-      const flipped = isDarkMode
-        ? remapColorForDarkMode(activeStroke, "stroke")
-        : remapColorForLightMode(activeStroke, "stroke");
-      api.updateScene({ appState: { currentItemStrokeColor: flipped }, captureUpdate: "NEVER" });
     }
 
     const liveElements = sceneElements.filter(el=>!el.isDeleted && !isAiAuditNoteElement(el));
@@ -1747,7 +1561,6 @@ export default function Home() {
           />
         )}
         <Excalidraw
-          key={isDarkMode ? "dark" : "light"}
           theme={isDarkMode ? "dark" : "light"}
           excalidrawAPI={(api) => {
             excalidrawApiRef.current = api;
@@ -1764,17 +1577,6 @@ export default function Home() {
                 ? prev
                 : { zoom: nextZoom, scrollX: nextScrollX, scrollY: nextScrollY }
             ));
-            if (applyStrokeOnNextChange.current) {
-              applyStrokeOnNextChange.current = false;
-              const targetStroke = isDarkMode ? "#ffffff" : "#1e1e1e";
-              const api = excalidrawApiRef.current;
-              if (api) {
-                api.updateScene({
-                  appState: { currentItemStrokeColor: targetStroke },
-                  captureUpdate: "NEVER",
-                });
-              }
-            }
             if (canvasGridRef.current) {
               const zoom = appState.zoom?.value ?? 1;
               const step = 20 * zoom;
@@ -1791,16 +1593,10 @@ export default function Home() {
             },
           }}
           initialData={{
-            elements: pendingThemeSwitchRef.current?.elements,
             appState: {
               viewBackgroundColor: "transparent",
               gridModeEnabled: false,
               zenModeEnabled: true,
-              scrollX: pendingThemeSwitchRef.current?.scrollX ?? 0,
-              scrollY: pendingThemeSwitchRef.current?.scrollY ?? 0,
-              zoom: pendingThemeSwitchRef.current?.zoom ?? { value: 1 },
-              currentItemStrokeColor: pendingThemeSwitchRef.current?.currentItemStrokeColor
-                ?? (isDarkMode ? "#ffffff" : "#1e1e1e"),
             },
           }}
         />
@@ -2418,24 +2214,11 @@ export default function Home() {
                 <span style={{ color: showGridlines ? "#22c55e" : uiTheme.muted, fontWeight:700, fontSize:11, letterSpacing:"0.08em", textTransform:"uppercase" }}>{showGridlines ? "On" : "Off"}</span>
               </button>
               <button onClick={() => {
-                const api = excalidrawApiRef.current;
-                const newDark = !isDarkMode;
-                if (api) {
-                  const appState = api.getAppState();
-                  const currentStroke = appState.currentItemStrokeColor || (isDarkMode ? "#ffffff" : "#1e1e1e");
-                  pendingThemeSwitchRef.current = {
-                    elements: api.getSceneElements().map(el => remapSceneElementForTheme(el, newDark)),
-                    scrollX: appState.scrollX ?? 0,
-                    scrollY: appState.scrollY ?? 0,
-                    zoom: appState.zoom ?? { value: 1 },
-                    currentItemStrokeColor: newDark
-                      ? remapColorForDarkMode(currentStroke, "stroke")
-                      : remapColorForLightMode(currentStroke, "stroke"),
-                  };
-                }
-                lastAppliedThemeModeRef.current = newDark;
-                applyStrokeOnNextChange.current = true;
-                setIsDarkMode(newDark);
+                // Dark mode is now purely a display concern — Excalidraw
+                // applies a CSS invert filter to the canvas in dark theme,
+                // so stored stroke colors stay as their natural light-mode
+                // values and the filter renders them appropriately.
+                setIsDarkMode(prev => !prev);
               }} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", border:`1px solid ${uiTheme.panelBorder}`, borderRadius:12, background:uiTheme.surface, color:uiTheme.text, padding:"12px 14px", cursor:"pointer" }}>
                 <span style={{ display:"flex", flexDirection:"column", alignItems:"flex-start", gap:2 }}>
                   <span style={{ fontWeight:600 }}>Dark mode</span>

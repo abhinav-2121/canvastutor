@@ -77,10 +77,454 @@ function RailButton({ active, onClick, icon, tooltip, badge, pulse, uiTheme }) {
   );
 }
 
+// Convert a #rrggbb hex string to {h,s,l} with h ∈ [0,360) and s,l ∈ [0,100].
+function hexToHsl(hex) {
+  if (!hex) return null;
+  const raw = String(hex).trim().toLowerCase().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/.test(raw)) return null;
+  const r = parseInt(raw.slice(0, 2), 16) / 255;
+  const g = parseInt(raw.slice(2, 4), 16) / 255;
+  const b = parseInt(raw.slice(4, 6), 16) / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return { h: 0, s: 0, l: l * 100 };
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
+  else if (max === g) h = ((b - r) / d + 2) / 6;
+  else h = ((r - g) / d + 4) / 6;
+  return { h: h * 360, s: s * 100, l: l * 100 };
+}
+
+// Force every visible stroke to true black before exporting for OCR.
+// The OCR + threshold pipeline (`prepareOcrImageDataUrl`) wants
+// high-contrast dark ink on white paper. Without this, a light yellow or
+// pink stroke (luma > 185) gets thresholded to white and disappears.
+function ocrSafeElements(elements) {
+  if (!Array.isArray(elements)) return elements;
+  return elements.map((el) => {
+    if (!el || el.isDeleted) return el;
+    if (!el.strokeColor || el.strokeColor === "transparent") return el;
+    return { ...el, strokeColor: "#1e1e1e" };
+  });
+}
+
+// Convert an HSL triplet to a #rrggbb hex string. Hue 0–360, S/L 0–100.
+function hslToHex(h, s, l) {
+  s /= 100;
+  l /= 100;
+  const a = s * Math.min(l, 1 - l);
+  const toChannel = (n) => {
+    const k = (n + h / 30) % 12;
+    const channel = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(255 * channel).toString(16).padStart(2, "0");
+  };
+  return `#${toChannel(0)}${toChannel(8)}${toChannel(4)}`;
+}
+
+// HSL → [r, g, b]. Hue 0–360, S/L 0–100. Used for pixel-accurate wheel
+// painting on canvas.
+function hslToRgb(h, s, l) {
+  s /= 100;
+  l /= 100;
+  const a = s * Math.min(l, 1 - l);
+  const channel = (n) => {
+    const k = (n + h / 30) % 12;
+    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+  };
+  return [
+    Math.round(channel(0) * 255),
+    Math.round(channel(8) * 255),
+    Math.round(channel(4) * 255),
+  ];
+}
+
+const WHEEL_SIZE = 220;
+const WHEEL_RADIUS = WHEEL_SIZE / 2;
+
+// A standard HSL colour wheel: hue from angle, saturation from radius
+// (0 at the centre → fully saturated at the edge). The `Contrast` slider
+// drives lightness over the full 0–100 range, so 0 paints the entire
+// wheel black and 100 paints it pure white.
+function ColorWheelPicker({
+  currentColor,
+  useDefaultInk,
+  recentColors,
+  onPickColor,
+  onPickDefaultInk,
+  isDarkMode,
+  railWidth,
+}) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef(null);
+  const canvasRef = useRef(null);
+  // Lightness is 0–100. 50 is the vivid middle. 0 = whole wheel black,
+  // 100 = whole wheel white.
+  const [lightness, setLightness] = useState(50);
+  // Indicator position in pixels relative to the wheel centre. Distance
+  // from the centre IS the saturation — what you see under the dot is
+  // exactly the colour we publish.
+  const [indicator, setIndicator] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+
+  // Paint the wheel pixel by pixel so the colour under the indicator is
+  // exactly the colour we compute from (angle, distance, lightness).
+  useEffect(() => {
+    if (!open) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = typeof window !== "undefined" ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
+    const internal = Math.round(WHEEL_SIZE * dpr);
+    canvas.width = internal;
+    canvas.height = internal;
+    canvas.style.width = `${WHEEL_SIZE}px`;
+    canvas.style.height = `${WHEEL_SIZE}px`;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const imageData = ctx.createImageData(internal, internal);
+    const pixels = imageData.data;
+    const cx = internal / 2;
+    const cy = internal / 2;
+    const radius = internal / 2;
+    for (let y = 0; y < internal; y++) {
+      for (let x = 0; x < internal; x++) {
+        const dx = x - cx;
+        const dy = y - cy;
+        const distance = Math.hypot(dx, dy);
+        const i = (y * internal + x) * 4;
+        if (distance > radius) {
+          pixels[i + 3] = 0;
+          continue;
+        }
+        const angle = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+        const hue = (angle + 360) % 360;
+        const sat = Math.min(100, (distance / radius) * 100);
+        const [r, g, b] = hslToRgb(hue, sat, lightness);
+        pixels[i] = r;
+        pixels[i + 1] = g;
+        pixels[i + 2] = b;
+        pixels[i + 3] = 255;
+        // Soft anti-aliased rim so the wheel edge doesn't look jagged.
+        if (distance > radius - 1.5) {
+          pixels[i + 3] = Math.round(255 * Math.max(0, radius - distance) / 1.5);
+        }
+      }
+    }
+    ctx.putImageData(imageData, 0, 0);
+  }, [open, lightness]);
+
+  // When the picker opens or `currentColor` changes, snap the indicator
+  // to the spot under that colour on the visible wheel.
+  useEffect(() => {
+    if (!open) return;
+    if (useDefaultInk) {
+      setIndicator({ x: 0, y: 0 });
+      return;
+    }
+    const hsl = hexToHsl(currentColor);
+    if (!hsl) return;
+    const radians = ((hsl.h - 90) * Math.PI) / 180;
+    const dist = (hsl.s / 100) * WHEEL_RADIUS;
+    setIndicator({
+      x: Math.cos(radians) * dist,
+      y: Math.sin(radians) * dist,
+    });
+    setLightness(Math.round(hsl.l));
+  }, [open, currentColor, useDefaultInk]);
+
+  useEffect(() => {
+    if (!open) return;
+    function handleDocClick(event) {
+      if (containerRef.current && !containerRef.current.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", handleDocClick);
+    return () => document.removeEventListener("mousedown", handleDocClick);
+  }, [open]);
+
+  function applyFromClient(clientX, clientY) {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const distance = Math.hypot(dx, dy);
+    if (distance > WHEEL_RADIUS) {
+      const scale = WHEEL_RADIUS / distance;
+      dx *= scale;
+      dy *= scale;
+    }
+    setIndicator({ x: dx, y: dy });
+    const clampedDist = Math.min(distance, WHEEL_RADIUS);
+    const angle = (Math.atan2(dy, dx) * 180) / Math.PI + 90;
+    const hue = (angle + 360) % 360;
+    const sat = Math.min(100, (clampedDist / WHEEL_RADIUS) * 100);
+    onPickColor(hslToHex(hue, sat, lightness));
+  }
+
+  function handlePointerDown(event) {
+    event.preventDefault();
+    setIsDragging(true);
+    applyFromClient(event.clientX, event.clientY);
+    function onMove(moveEvent) {
+      applyFromClient(moveEvent.clientX, moveEvent.clientY);
+    }
+    function onUp() {
+      setIsDragging(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    }
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function handleLightnessChange(value) {
+    const nextLightness = Number(value);
+    setLightness(nextLightness);
+    if (useDefaultInk) return;
+    const distance = Math.min(WHEEL_RADIUS, Math.hypot(indicator.x, indicator.y));
+    const angle = (Math.atan2(indicator.y, indicator.x) * 180) / Math.PI + 90;
+    const hue = (angle + 360) % 360;
+    const sat = Math.min(100, (distance / WHEEL_RADIUS) * 100);
+    onPickColor(hslToHex(hue, sat, nextLightness));
+  }
+
+  const intelligentInkVisual = isDarkMode ? "#f0f0f0" : "#1e1e1e";
+  // Custom colours are shown literally regardless of theme — the user
+  // picked them deliberately. Only the Intelligent Contrast option flips
+  // with the theme.
+  const buttonSwatch = useDefaultInk ? intelligentInkVisual : currentColor;
+  const panelBg = isDarkMode ? "rgba(36,36,36,0.99)" : "rgba(255,255,255,0.99)";
+  const panelBorder = isDarkMode ? "rgba(255,255,255,0.09)" : "rgba(160,160,150,0.22)";
+  const labelColor = isDarkMode ? "#9a9a9a" : "#74726d";
+
+  return (
+    <div
+      ref={containerRef}
+      style={{
+        position: "fixed",
+        bottom: 18,
+        right: railWidth + 16,
+        zIndex: 35,
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        title="Stroke colour"
+        style={{
+          width: 40,
+          height: 40,
+          borderRadius: 12,
+          border: `1px solid ${isDarkMode ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)"}`,
+          background: panelBg,
+          boxShadow: isDarkMode
+            ? "0 8px 22px rgba(0,0,0,0.55)"
+            : "0 6px 18px rgba(60,60,54,0.12)",
+          cursor: "pointer",
+          display: "grid",
+          placeItems: "center",
+          padding: 0,
+        }}
+      >
+        <span
+          style={{
+            width: 22,
+            height: 22,
+            borderRadius: "50%",
+            background: buttonSwatch,
+            border: `1.5px solid ${isDarkMode ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.22)"}`,
+            boxShadow: "inset 0 1px 2px rgba(0,0,0,0.18)",
+            transition: "background 0.18s ease",
+          }}
+        />
+      </button>
+      {open && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: 50,
+            right: 0,
+            width: 252,
+            padding: 14,
+            borderRadius: 18,
+            background: panelBg,
+            border: `1px solid ${panelBorder}`,
+            boxShadow: isDarkMode
+              ? "0 16px 38px rgba(0,0,0,0.6)"
+              : "0 12px 30px rgba(40,40,30,0.16)",
+            fontFamily: "inherit",
+          }}
+        >
+          <div
+            style={{
+              position: "relative",
+              width: WHEEL_SIZE,
+              height: WHEEL_SIZE,
+              margin: "0 auto 14px",
+              touchAction: "none",
+              userSelect: "none",
+            }}
+          >
+            <canvas
+              ref={canvasRef}
+              onPointerDown={handlePointerDown}
+              style={{
+                width: "100%",
+                height: "100%",
+                borderRadius: "50%",
+                cursor: isDragging ? "grabbing" : "crosshair",
+                display: "block",
+                opacity: useDefaultInk ? 0.6 : 1,
+                transition: "opacity 0.18s ease",
+              }}
+            />
+            {!useDefaultInk && (
+              <div
+                aria-hidden
+                style={{
+                  position: "absolute",
+                  left: WHEEL_RADIUS + indicator.x,
+                  top: WHEEL_RADIUS + indicator.y,
+                  width: 18,
+                  height: 18,
+                  marginLeft: -9,
+                  marginTop: -9,
+                  borderRadius: "50%",
+                  background: currentColor,
+                  border: "2.5px solid #ffffff",
+                  boxShadow: "0 0 0 1px rgba(0,0,0,0.45), 0 2px 8px rgba(0,0,0,0.4)",
+                  pointerEvents: "none",
+                  transform: isDragging ? "scale(1.18)" : "scale(1)",
+                  transition: "transform 0.12s ease",
+                }}
+              />
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
+            <span style={{
+              fontSize: 9, fontWeight: 700, letterSpacing: "0.14em",
+              textTransform: "uppercase", fontFamily: "IBM Plex Mono, monospace",
+              color: labelColor, flexShrink: 0,
+            }}>Contrast</span>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value={lightness}
+              onChange={(event) => handleLightnessChange(event.target.value)}
+              style={{ flex: 1, accentColor: "#4f7fff" }}
+            />
+          </div>
+
+          <div style={{ marginBottom: 12 }}>
+            <span style={{
+              display: "block", marginBottom: 6,
+              fontSize: 9, fontWeight: 700, letterSpacing: "0.14em",
+              textTransform: "uppercase", fontFamily: "IBM Plex Mono, monospace",
+              color: labelColor,
+            }}>Recent</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              {[0, 1, 2, 3, 4].map((slot) => {
+                const color = recentColors?.[slot];
+                if (!color) {
+                  return (
+                    <div
+                      key={slot}
+                      aria-hidden
+                      style={{
+                        width: 26, height: 26, borderRadius: 8,
+                        border: `1px dashed ${isDarkMode ? "rgba(255,255,255,0.1)" : "rgba(120,118,113,0.25)"}`,
+                        background: "transparent",
+                      }}
+                    />
+                  );
+                }
+                const isActive = !useDefaultInk && currentColor?.toLowerCase() === color.toLowerCase();
+                return (
+                  <button
+                    key={slot}
+                    type="button"
+                    onClick={() => onPickColor(color)}
+                    title={color}
+                    style={{
+                      width: 26, height: 26, borderRadius: 8,
+                      padding: 0, cursor: "pointer",
+                      border: isActive
+                        ? `2px solid ${isDarkMode ? "#9ab5ff" : "#4f7fff"}`
+                        : `1px solid ${isDarkMode ? "rgba(255,255,255,0.16)" : "rgba(0,0,0,0.12)"}`,
+                      background: color,
+                      boxShadow: "inset 0 1px 2px rgba(0,0,0,0.18)",
+                    }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onPickDefaultInk()}
+            style={{
+              width: "100%",
+              display: "flex", alignItems: "center", gap: 10,
+              padding: "9px 11px",
+              borderRadius: 11,
+              border: useDefaultInk
+                ? `1.5px solid ${isDarkMode ? "#9ab5ff" : "#4f7fff"}`
+                : `1px solid ${isDarkMode ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.1)"}`,
+              background: useDefaultInk
+                ? (isDarkMode ? "rgba(99,148,255,0.14)" : "rgba(79,127,255,0.08)")
+                : (isDarkMode ? "rgba(255,255,255,0.03)" : "rgba(0,0,0,0.02)"),
+              cursor: "pointer",
+              fontFamily: "inherit",
+              textAlign: "left",
+              transition: "all 0.16s ease",
+            }}
+          >
+            <span
+              style={{
+                width: 20, height: 20, borderRadius: "50%",
+                background: intelligentInkVisual,
+                border: `1.5px solid ${isDarkMode ? "rgba(255,255,255,0.4)" : "rgba(0,0,0,0.22)"}`,
+                boxShadow: "inset 0 1px 2px rgba(0,0,0,0.2)",
+                flexShrink: 0,
+              }}
+            />
+            <span style={{ flex: 1, minWidth: 0 }}>
+              <span style={{
+                display: "block",
+                fontSize: 12, fontWeight: 600,
+                color: isDarkMode ? "#eaeaea" : "#1f1f1f",
+                lineHeight: 1.2,
+              }}>Intelligent Contrast</span>
+              <span style={{
+                display: "block",
+                marginTop: 2,
+                fontSize: 10, color: labelColor,
+                lineHeight: 1.3,
+              }}>Ink that flips with the theme</span>
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // AI feedback overlay layer. Renders floating cards (with optional arrows
 // to scene-space targets) over the canvas. Keeps the card sized to its
 // content so feedback is fully visible and never bleeds off-screen.
-function AiFeedbackLayer({ cards, viewport, railWidth, isDarkMode, onDismiss }) {
+function AiFeedbackLayer({ cards, railWidth, isDarkMode, onDismiss }) {
   if (!cards?.length) return null;
   const viewportWidth = typeof window === "undefined" ? 1280 : window.innerWidth;
   const viewportHeight = typeof window === "undefined" ? 720 : window.innerHeight;
@@ -96,101 +540,60 @@ function AiFeedbackLayer({ cards, viewport, railWidth, isDarkMode, onDismiss }) 
         const screenTop = topOffset + index * 16;
         const isWarn = card.kind === "warn";
 
-        // Compute target point in screen space (centre of target rect)
-        let arrowPath = null;
-        if (card.targetSceneRect) {
-          const zoom = Math.max(0.05, viewport.zoom || 1);
-          const scrollX = viewport.scrollX || 0;
-          const scrollY = viewport.scrollY || 0;
-          const tx = ((card.targetSceneRect.minX + card.targetSceneRect.maxX) / 2 + scrollX) * zoom;
-          const ty = ((card.targetSceneRect.minY + card.targetSceneRect.maxY) / 2 + scrollY) * zoom;
-          // Clamp to visible canvas area so the arrow head stays on screen.
-          const clampedTx = Math.max(8, Math.min(canvasRight - 8, tx));
-          const clampedTy = Math.max(8, Math.min(viewportHeight - 8, ty));
-          // Arrow start: bottom-left corner area of the card
-          const sx = screenLeft + 18;
-          const sy = screenTop + 70;
-          arrowPath = { sx, sy, tx: clampedTx, ty: clampedTy };
-        }
-
         return (
-          <div key={card.id}>
-            {arrowPath && (
-              <svg
-                style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
-                aria-hidden
+          <div
+            key={card.id}
+            className="anim-slide-down"
+            style={{
+              position: "absolute",
+              left: screenLeft,
+              top: screenTop,
+              width: cardMaxWidth,
+              maxHeight: `min(60vh, ${viewportHeight - topOffset - 24}px)`,
+              overflowY: "auto",
+              pointerEvents: "auto",
+              background: isWarn
+                ? (isDarkMode ? "linear-gradient(135deg, rgba(58,18,18,0.97), rgba(48,14,14,0.97))" : "linear-gradient(135deg, rgba(255,243,243,0.98), rgba(254,226,226,0.98))")
+                : (isDarkMode ? "linear-gradient(135deg, rgba(14,40,28,0.97), rgba(10,32,22,0.97))" : "linear-gradient(135deg, rgba(240,253,244,0.98), rgba(225,247,233,0.98))"),
+              color: isWarn
+                ? (isDarkMode ? "#fca5a5" : "#991b1b")
+                : (isDarkMode ? "#9ae5be" : "#0f5132"),
+              border: `1px solid ${isWarn ? (isDarkMode ? "#7f2222" : "#fca5a5") : (isDarkMode ? "#1f5239" : "#86efac")}`,
+              borderRadius: 14,
+              padding: "12px 14px 12px 14px",
+              fontFamily: "inherit",
+              fontSize: 13,
+              lineHeight: 1.55,
+              boxShadow: isDarkMode
+                ? "0 10px 28px rgba(0,0,0,0.55)"
+                : "0 8px 24px rgba(40,40,30,0.14)",
+              backdropFilter: "blur(10px)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+              <span style={{ fontSize: 14 }}>{isWarn ? "!" : "✓"}</span>
+              <span style={{
+                fontSize: 9, fontWeight: 700, letterSpacing: "0.14em", textTransform: "uppercase",
+                fontFamily: "IBM Plex Mono, monospace", opacity: 0.85,
+              }}>
+                {isWarn ? "Check this step" : "Looks right"}
+              </span>
+              <button
+                onClick={() => onDismiss?.(card.id)}
+                style={{
+                  marginLeft: "auto", width: 22, height: 22, borderRadius: 6,
+                  background: "transparent", border: "none", cursor: "pointer",
+                  color: "currentColor", opacity: 0.55,
+                  display: "grid", placeItems: "center",
+                }}
+                title="Dismiss"
               >
-                <defs>
-                  <marker id={`arrowhead-${card.id}`} viewBox="0 0 10 10" refX="8" refY="5" markerWidth="9" markerHeight="9" orient="auto">
-                    <path d="M0,0 L10,5 L0,10 z" fill={isWarn ? "#f59e0b" : "#10b981"} />
-                  </marker>
-                </defs>
-                <path
-                  d={`M ${arrowPath.sx} ${arrowPath.sy} Q ${(arrowPath.sx + arrowPath.tx) / 2} ${arrowPath.sy + (arrowPath.ty - arrowPath.sy) * 0.15}, ${arrowPath.tx} ${arrowPath.ty}`}
-                  stroke={isWarn ? "#f59e0b" : "#10b981"}
-                  strokeWidth="2"
-                  strokeDasharray="6 4"
-                  fill="none"
-                  opacity="0.85"
-                  markerEnd={`url(#arrowhead-${card.id})`}
-                  style={{ animation: "fadeUp 0.32s ease both" }}
-                />
-                <circle cx={arrowPath.tx} cy={arrowPath.ty} r="14" fill="none" stroke={isWarn ? "#f59e0b" : "#10b981"} strokeWidth="1.5" opacity="0.6" />
-              </svg>
-            )}
-            <div
-              className="anim-slide-down"
-              style={{
-                position: "absolute",
-                left: screenLeft,
-                top: screenTop,
-                width: cardMaxWidth,
-                maxHeight: `min(60vh, ${viewportHeight - topOffset - 24}px)`,
-                overflowY: "auto",
-                pointerEvents: "auto",
-                background: isWarn
-                  ? (isDarkMode ? "linear-gradient(135deg, rgba(58,38,12,0.97), rgba(48,30,8,0.97))" : "linear-gradient(135deg, rgba(255,251,243,0.98), rgba(254,243,224,0.98))")
-                  : (isDarkMode ? "linear-gradient(135deg, rgba(14,40,28,0.97), rgba(10,32,22,0.97))" : "linear-gradient(135deg, rgba(240,253,244,0.98), rgba(225,247,233,0.98))"),
-                color: isWarn
-                  ? (isDarkMode ? "#f4d28a" : "#7c4a05")
-                  : (isDarkMode ? "#9ae5be" : "#0f5132"),
-                border: `1px solid ${isWarn ? (isDarkMode ? "#5b4222" : "#facc15") : (isDarkMode ? "#1f5239" : "#86efac")}`,
-                borderRadius: 14,
-                padding: "12px 14px 12px 14px",
-                fontFamily: "inherit",
-                fontSize: 13,
-                lineHeight: 1.55,
-                boxShadow: isDarkMode
-                  ? "0 10px 28px rgba(0,0,0,0.55)"
-                  : "0 8px 24px rgba(40,40,30,0.14)",
-                backdropFilter: "blur(10px)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                <span style={{ fontSize: 14 }}>{isWarn ? "âš " : "âœ"}</span>
-                <span style={{
-                  fontSize: 9, fontWeight: 700, letterSpacing: "0.14em", textTransform: "uppercase",
-                  fontFamily: "IBM Plex Mono, monospace", opacity: 0.85,
-                }}>
-                  {isWarn ? "Check this step" : "Looks right"}
-                </span>
-                <button
-                  onClick={() => onDismiss?.(card.id)}
-                  style={{
-                    marginLeft: "auto", width: 22, height: 22, borderRadius: 6,
-                    background: "transparent", border: "none", cursor: "pointer",
-                    color: "currentColor", opacity: 0.55,
-                    display: "grid", placeItems: "center",
-                  }}
-                  title="Dismiss"
-                >
-                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                    <path d="M18 6L6 18M6 6l12 12"/>
-                  </svg>
-                </button>
-              </div>
-              <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{card.message}</p>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <path d="M18 6L6 18M6 6l12 12"/>
+                </svg>
+              </button>
             </div>
+            <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, whiteSpace: "pre-wrap" }}>{card.message}</p>
           </div>
         );
       })}
@@ -265,7 +668,11 @@ function getClusterTrackingKey(elements) {
 }
 
 function isAiAuditNoteElement(element) {
-  return Boolean(element?.customData?.aiAuditNote);
+  return Boolean(element?.customData?.aiAuditNote || element?.customData?.aiHighlight);
+}
+
+function resolveDefaultInk(darkMode) {
+  return darkMode ? "#ffffff" : "#1e1e1e";
 }
 
 function getStrokePolyline(element) {
@@ -712,10 +1119,15 @@ export default function Home() {
   // Floating AI feedback cards (rendered as a React overlay on top of the
   // canvas instead of inserted as Excalidraw text elements).
   const [aiFeedbackOverlays, setAiFeedbackOverlays] = useState([]);
-  // Tracks the canvas viewport (scrollX, scrollY, zoom) so overlays and the
-  // arrows pointing to scene-space targets stay anchored when the user pans
-  // or zooms.
-  const [canvasViewport, setCanvasViewport] = useState({ scrollX: 0, scrollY: 0, zoom: 1 });
+  // Default stroke colour for new drawings (drives the floating colour
+  // wheel and Excalidraw's `currentItemStrokeColor`). `useDefaultInk` is
+  // true when the user has selected "Intelligent Contrast" — the stored
+  // colour is always #1e1e1e and Excalidraw's dark-mode filter visually
+  // flips it. `recentColors` is the last-five list shown under the
+  // contrast slider.
+  const [pickerColor, setPickerColor] = useState("#1e1e1e");
+  const [useDefaultInk, setUseDefaultInk] = useState(true);
+  const [recentColors, setRecentColors] = useState([]);
 
   // â"€â"€ Refs (all preserved) â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€â"€
   const dragStateRef = useRef(null);
@@ -744,6 +1156,16 @@ export default function Home() {
   const excalidrawApiRef = useRef(null);
   const canvasGridRef = useRef(null);
   const chatEndRef = useRef(null);
+  // Mirrors `useDefaultInk` for handleSceneChange (which is recreated each
+  // render but can be called by Excalidraw's onChange with a stale
+  // closure if the user picks a colour while a stroke is mid-flight).
+  const useDefaultInkRef = useRef(true);
+  // Element ids of strokes drawn while Intelligent Contrast was active.
+  // Stored in memory only — we deliberately do NOT mutate the scene
+  // elements (via api.updateScene or customData) while a stroke is being
+  // drawn, because that races Excalidraw's in-progress element reference
+  // and turns the stroke into a single point.
+  const intelligentInkIdsRef = useRef(new Set());
 
   const uiTheme = isDarkMode ? DARK_THEME : LIGHT_THEME;
 
@@ -777,6 +1199,41 @@ export default function Home() {
     if (localStorage.getItem("aiTutorDarkMode") === "1") setIsDarkMode(true);
     if (localStorage.getItem("aiTutorGridlines") === "1") setShowGridlines(true);
   }, []);
+
+  useEffect(() => { useDefaultInkRef.current = useDefaultInk; }, [useDefaultInk]);
+
+  // Theme-sync for Intelligent-Contrast strokes only. When the user
+  // toggles dark mode, walk elements whose ids we recorded as
+  // intelligent-ink and flip their strokeColor between #1e1e1e and
+  // #ffffff so the ink stays visible. Custom-colour strokes are left
+  // alone — they keep the exact shade the user picked.
+  useEffect(() => {
+    if (!isCanvasReady) return;
+    const api = excalidrawApiRef.current;
+    if (!api) return;
+    const resolved = resolveDefaultInk(isDarkMode);
+    const ids = intelligentInkIdsRef.current;
+    if (ids.size > 0) {
+      const elements = api.getSceneElements();
+      let changed = false;
+      const next = elements.map((element) => {
+        if (!ids.has(element.id)) return element;
+        if (element.strokeColor === resolved) return element;
+        changed = true;
+        return { ...element, strokeColor: resolved };
+      });
+      if (changed) {
+        api.updateScene({ elements: next, captureUpdate: "NEVER" });
+      }
+    }
+    if (useDefaultInkRef.current) {
+      api.updateScene({
+        appState: { currentItemStrokeColor: resolved },
+        captureUpdate: "NEVER",
+      });
+      setPickerColor(resolved);
+    }
+  }, [isDarkMode, isCanvasReady]);
 
   useEffect(() => {
     window.localStorage.setItem("aiTutorDarkMode", isDarkMode ? "1" : "0");
@@ -834,25 +1291,93 @@ export default function Home() {
   }
 
   // Push an AI feedback bubble onto the screen. `targetSceneRect`, if
-  // provided, is the bounding box (in Excalidraw scene coordinates) of the
-  // section of work the feedback refers to — used to draw an arrow from the
-  // card to that area. Pass null for global feedback (no arrow).
-  function pushAiFeedback(message, kind = "ok", targetSceneRect = null) {
+  // provided, is the bounding box (in scene coords) of the work the
+  // feedback refers to — we draw a red highlight box and an arrow into
+  // the canvas pointing at it, as if the user had marked it themselves.
+  // The arrow is rendered as real Excalidraw elements so it stays anchored
+  // to the canvas (moves with pan/zoom), not as an HTML overlay that
+  // tracks the user's screen.
+  async function pushAiFeedback(message, kind = "ok", targetSceneRect = null) {
     if (!message?.trim()) return;
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setAiNotes(prev => [
       { id, kind, message, time: formatTime(new Date()) },
       ...prev,
     ].slice(0, 30));
+
+    let canvasElementIds = [];
+    if (kind === "warn" && targetSceneRect) {
+      const api = excalidrawApiRef.current;
+      if (api) {
+        try {
+          const { convertToExcalidrawElements } = await import("@excalidraw/excalidraw");
+          const pad = 12;
+          const minX = targetSceneRect.minX - pad;
+          const minY = targetSceneRect.minY - pad;
+          const width = (targetSceneRect.maxX - targetSceneRect.minX) + pad * 2;
+          const height = (targetSceneRect.maxY - targetSceneRect.minY) + pad * 2;
+
+          // Arrow anchored above-and-to-the-right of the highlight so it
+          // doesn't overlap the user's work, and points down-left into the
+          // top-right corner of the highlight.
+          const arrowStartX = targetSceneRect.maxX + 140;
+          const arrowStartY = targetSceneRect.minY - 110;
+          const arrowEndX = targetSceneRect.maxX + 4;
+          const arrowEndY = targetSceneRect.minY + 4;
+
+          const built = convertToExcalidrawElements([
+            {
+              type: "rectangle",
+              x: minX,
+              y: minY,
+              width,
+              height,
+              strokeColor: "#ef4444",
+              backgroundColor: "#fecaca",
+              fillStyle: "hachure",
+              strokeWidth: 2,
+              roughness: 1,
+              opacity: 55,
+              roundness: { type: 3 },
+              locked: true,
+            },
+            {
+              type: "arrow",
+              x: arrowStartX,
+              y: arrowStartY,
+              width: arrowEndX - arrowStartX,
+              height: arrowEndY - arrowStartY,
+              points: [[0, 0], [arrowEndX - arrowStartX, arrowEndY - arrowStartY]],
+              strokeColor: "#ef4444",
+              strokeWidth: 2.5,
+              roughness: 1,
+              endArrowhead: "arrow",
+              locked: true,
+            },
+          ]);
+
+          const tagged = built.map(element => ({
+            ...element,
+            locked: true,
+            customData: { ...(element.customData || {}), aiHighlight: id },
+          }));
+          canvasElementIds = tagged.map(element => element.id);
+          api.updateScene({
+            elements: [...api.getSceneElements(), ...tagged],
+            captureUpdate: "NEVER",
+          });
+        } catch (error) {
+          console.error("Failed to draw AI highlight:", error);
+        }
+      }
+    }
+
     setAiFeedbackOverlays(prev => {
-      // Replace any older overlay of the same kind so we don't pile up
-      // duplicate "everything good" cards. Keep at most 2 overlays on
-      // screen at a time (newest first).
       const filtered = kind === "ok"
         ? prev.filter(card => card.kind !== "ok")
         : prev;
       return [
-        { id, kind, message, targetSceneRect, createdAt: Date.now() },
+        { id, kind, message, canvasElementIds, createdAt: Date.now() },
         ...filtered,
       ].slice(0, 2);
     });
@@ -860,7 +1385,20 @@ export default function Home() {
   }
 
   function dismissAiFeedback(id) {
-    setAiFeedbackOverlays(prev => prev.filter(card => card.id !== id));
+    setAiFeedbackOverlays(prev => {
+      const card = prev.find(c => c.id === id);
+      if (card?.canvasElementIds?.length) {
+        const api = excalidrawApiRef.current;
+        if (api) {
+          const idsToRemove = new Set(card.canvasElementIds);
+          const updated = api.getSceneElements().map(element =>
+            idsToRemove.has(element.id) ? { ...element, isDeleted: true } : element
+          );
+          api.updateScene({ elements: updated, captureUpdate: "NEVER" });
+        }
+      }
+      return prev.filter(c => c.id !== id);
+    });
   }
 
   async function runTimedWholePageAudit() {
@@ -892,7 +1430,7 @@ export default function Home() {
           partBoundsByLabel.set(partLabel, bounds);
           partLabels.push(partLabel);
         }
-        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:ocrSafeElements(clusterElements), appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         dataUrls.push(await prepareOcrImageDataUrl(blob, 1024));
       }
       if (!dataUrls.length) return;
@@ -1000,7 +1538,7 @@ export default function Home() {
         });
         if (candidateElements.length === 0) { setVisionStatusWithPriority("Rectangle contained no detectable answer content.","rectangle"); return; }
         const appState = api.getAppState();
-        const answerBlob = await exportToBlob({ elements:candidateElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const answerBlob = await exportToBlob({ elements:ocrSafeElements(candidateElements), appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         const answerImage = await prepareOcrImageDataUrl(answerBlob, 1024);
         setOcrDebugImages([answerImage]); setOcrIgnoredImages([]); setOcrCombinedImage(answerImage);
         setVisionStatusWithPriority("Sending boxed work to OCR...","rectangle");
@@ -1152,7 +1690,7 @@ export default function Home() {
     try {
       const { exportToBlob } = await import("@excalidraw/excalidraw");
       const appState = api.getAppState();
-      const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+      const blob = await exportToBlob({ elements:ocrSafeElements(clusterElements), appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
       const image = await prepareOcrImageDataUrl(blob, 1024);
       const response = await fetch("/api/vision-ocr", { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({ image, segmented:false, partCount:1 }) });
       const data = await response.json();
@@ -1246,7 +1784,7 @@ export default function Home() {
       for (const clusterElements of clusters) {
         const clusterBounds = getElementBounds(clusterElements);
         if (!clusterBounds) continue;
-        const blob = await exportToBlob({ elements:clusterElements, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:ocrSafeElements(clusterElements), appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         const contentWidth = Math.max(1, Math.ceil(clusterBounds.maxX-clusterBounds.minX));
         const contentHeight = Math.max(1, Math.ceil(clusterBounds.maxY-clusterBounds.minY));
         const maxSize = Math.max(contentWidth,contentHeight) > 760 ? 1024 : 768;
@@ -1254,7 +1792,7 @@ export default function Home() {
       }
       const ignoredDataUrls = [];
       for (const ignoredCluster of ignoredClusters) {
-        const blob = await exportToBlob({ elements:ignoredCluster, appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
+        const blob = await exportToBlob({ elements:ocrSafeElements(ignoredCluster), appState:{...appState, exportBackground:true, viewBackgroundColor:"#ffffff", theme:"light", exportWithDarkMode:false, gridModeEnabled:false}, files:api.getFiles(), mimeType:"image/png", exportPadding:44 });
         ignoredDataUrls.push(await prepareOcrImageDataUrl(blob, 512));
       }
       if (dataUrls.length === 0) { setVisionStatus("Nothing readable on the canvas."); return; }
@@ -1335,6 +1873,41 @@ export default function Home() {
     const previousIds = previousElementIdsRef.current;
     const newElements = liveElements.filter(el=>!previousIds.has(el.id));
     previousElementIdsRef.current = currentIds;
+
+    // Record which new elements were drawn while Intelligent Contrast was
+    // active. We only stash their ids in a ref — we do NOT touch the
+    // scene here, because the user could be mid-stroke and calling
+    // api.updateScene would replace Excalidraw's in-progress element
+    // reference and turn the stroke into a single point.
+    if (useDefaultInkRef.current && newElements.length > 0) {
+      for (const element of newElements) {
+        if (element.customData?.aiHighlight || element.customData?.aiAuditNote) continue;
+        if (!element.strokeColor || element.strokeColor === "transparent") continue;
+        intelligentInkIdsRef.current.add(element.id);
+      }
+    }
+
+    // Recent-colours bookkeeping: only count colours that the user has
+    // actually drawn with. Intelligent Contrast strokes (#1e1e1e, with
+    // `useDefaultInk` active) are excluded so they don't pollute the
+    // strip with the default ink colour.
+    if (!useDefaultInkRef.current && newElements.length > 0) {
+      const colorsAdded = new Set();
+      for (const element of newElements) {
+        if (element.isDeleted) continue;
+        if (element.customData?.aiHighlight || element.customData?.aiAuditNote) continue;
+        const stroke = element.strokeColor;
+        if (!stroke || stroke === "transparent") continue;
+        const normalized = stroke.toLowerCase();
+        if (normalized === "#1e1e1e") continue;
+        if (colorsAdded.has(normalized)) continue;
+        colorsAdded.add(normalized);
+        setRecentColors((prev) => {
+          const filtered = prev.filter((c) => c.toLowerCase() !== normalized);
+          return [stroke, ...filtered].slice(0, 5);
+        });
+      }
+    }
 
     if (question?.trim() && finalAnswer?.trim() && newElements.length > 0) {
       const appState = excalidrawApiRef.current.getAppState();
@@ -1442,6 +2015,29 @@ export default function Home() {
           top: auto !important;
           bottom: calc(100% + 10px) !important;
         }
+
+        /* Tutor-specific toolbar trim: hide the main-menu hamburger (we
+           have our own right rail), the library sidebar trigger, the
+           "extra tools" dropdown (frame/laser/embed), the divider
+           that sits just before it, and the always-empty "exit zen
+           mode" pill (zen mode is forced on). Tools listed in
+           UIOptions handle the image and diamond removal. */
+        .excalidraw .main-menu-trigger,
+        .excalidraw .sidebar-trigger,
+        .excalidraw .App-toolbar__extra-tools-trigger,
+        .excalidraw .App-toolbar__divider,
+        .excalidraw .disable-zen-mode,
+        .excalidraw .disable-zen-mode--visible {
+          display: none !important;
+        }
+
+        /* Disable Excalidraw's dark-mode canvas filter — we don't want
+           user-picked custom colours to shift between themes. The only
+           theme-aware ink is the "Intelligent Contrast" preset, which
+           we flip manually via customData.useDefaultInk tagging. */
+        .excalidraw.theme--dark canvas {
+          filter: none !important;
+        }
         .excalidraw .footer,
         .excalidraw .help-icon,
         .excalidraw .scroll-back-to-content,
@@ -1539,10 +2135,43 @@ export default function Home() {
       {/* â"€â"€ AI feedback overlays (floating cards with optional arrows) â"€â"€ */}
       <AiFeedbackLayer
         cards={aiFeedbackOverlays}
-        viewport={canvasViewport}
         railWidth={RAIL_WIDTH}
         isDarkMode={isDarkMode}
         onDismiss={dismissAiFeedback}
+      />
+
+      {/* â"€â"€ Floating colour-wheel picker (sits beside the bottom toolbar) â"€â"€ */}
+      <ColorWheelPicker
+        currentColor={pickerColor}
+        useDefaultInk={useDefaultInk}
+        recentColors={recentColors}
+        isDarkMode={isDarkMode}
+        railWidth={RAIL_WIDTH}
+        onPickColor={(color) => {
+          setPickerColor(color);
+          setUseDefaultInk(false);
+          // Recent colours only update once the user actually draws
+          // something with the colour — see handleSceneChange.
+          const api = excalidrawApiRef.current;
+          if (api) {
+            api.updateScene({
+              appState: { currentItemStrokeColor: color },
+              captureUpdate: "NEVER",
+            });
+          }
+        }}
+        onPickDefaultInk={() => {
+          const resolved = resolveDefaultInk(isDarkMode);
+          setUseDefaultInk(true);
+          setPickerColor(resolved);
+          const api = excalidrawApiRef.current;
+          if (api) {
+            api.updateScene({
+              appState: { currentItemStrokeColor: resolved },
+              captureUpdate: "NEVER",
+            });
+          }
+        }}
       />
 
       {/* â"€â"€ Full-screen canvas â"€â"€ */}
@@ -1568,20 +2197,25 @@ export default function Home() {
           }}
           onChange={(elements, appState) => {
             handleSceneChange(elements);
-            // Keep viewport state in sync so overlay arrows track the canvas.
             const nextZoom = appState.zoom?.value ?? 1;
             const nextScrollX = appState.scrollX ?? 0;
             const nextScrollY = appState.scrollY ?? 0;
-            setCanvasViewport(prev => (
-              prev.zoom === nextZoom && prev.scrollX === nextScrollX && prev.scrollY === nextScrollY
-                ? prev
-                : { zoom: nextZoom, scrollX: nextScrollX, scrollY: nextScrollY }
-            ));
+            // Force zen mode to stay on — there's no surface for the user
+            // to turn it off (we hide the toggle), but Excalidraw's
+            // built-in keyboard shortcut (Alt+Z) could still flip it.
+            if (!appState.zenModeEnabled && excalidrawApiRef.current) {
+              excalidrawApiRef.current.updateScene({
+                appState: { zenModeEnabled: true },
+                captureUpdate: "NEVER",
+              });
+            }
+            // Update the gridlines background using SCREEN-space modulo so
+            // the grid pans/zooms in lockstep with canvas content
+            // (scrollX/scrollY are in scene coords).
             if (canvasGridRef.current) {
-              const zoom = appState.zoom?.value ?? 1;
-              const step = 20 * zoom;
-              const bgX = (((appState.scrollX ?? 0) % step) + step) % step;
-              const bgY = (((appState.scrollY ?? 0) % step) + step) % step;
+              const step = 20 * nextZoom;
+              const bgX = (((nextScrollX * nextZoom) % step) + step) % step;
+              const bgY = (((nextScrollY * nextZoom) % step) + step) % step;
               canvasGridRef.current.style.backgroundSize = `${step}px ${step}px`;
               canvasGridRef.current.style.backgroundPosition = `${bgX}px ${bgY}px`;
             }
@@ -1590,6 +2224,10 @@ export default function Home() {
             canvasActions: {
               loadScene:false, saveToActiveFile:false, export:false,
               saveAsImage:false, toggleTheme:false, changeViewBackgroundColor:false, clearCanvas:false,
+            },
+            tools: {
+              image: false,
+              diamond: false,
             },
           }}
           initialData={{

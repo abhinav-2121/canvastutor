@@ -14,37 +14,48 @@ serve both.
 
 ## Where things live
 
-- [`app/page.js`](app/page.js) — the entire client. Excalidraw canvas, right
-  rail, slide-in panels (chat / debug / menu), AI feedback overlays,
-  OCR/clustering pipeline, periodic auditor, colour-wheel picker, dark-mode
-  handling. It is intentionally one file; read it before assuming
-  structure.
-- [`app/api/tutor/route.js`](app/api/tutor/route.js) — question generator
-  (OpenAI). Returns `{ topic, problemLatex, finalAnswer }`.
-- [`app/api/vision-ocr/route.js`](app/api/vision-ocr/route.js) — Gemini
-  vision OCR. Reads handwriting → LaTeX. Supports a segmented mode that
-  reads multiple `Part N` crops in one call.
-- [`app/api/answer-check/route.js`](app/api/answer-check/route.js) — text
-  grader (Gemini). Three modes that share a model-cascade fallback:
-  `ambiguity` (default — final-answer match check), `working_check`
-  (per-cluster step audit), `full_audit` (30-second whole-page audit).
-- **Dark mode + colours**: Excalidraw's `.theme--dark canvas` rule
-  applies a `filter: invert(93%) hue-rotate(180deg)` that modulates
-  every stored stroke colour. We **explicitly disable** that filter
-  (CSS override in the global `<style jsx global>` block) so that
-  user-picked custom colours render literally and don't shift between
-  themes. The only thing that should change on theme toggle is the
-  "Intelligent Contrast" ink — when a new element appears while
-  `useDefaultInkRef.current === true`, `handleSceneChange` records its
-  id in the in-memory `intelligentInkIdsRef` Set (no `customData`, no
-  `api.updateScene` — that would race Excalidraw's in-progress
-  freedraw reference and collapse the stroke into a single point). A
-  `useEffect` on `isDarkMode` walks elements whose ids are in that Set
-  and flips their strokeColor between `#1e1e1e` (light theme) and
-  `#ffffff` (dark theme), and also resets `currentItemStrokeColor` so
-  subsequent intelligent-ink strokes pick up the right shade. Never
-  mass-remap untagged elements; that fights the user's deliberate
-  colour choices.
+- [`components/TutorApp.jsx`](components/TutorApp.jsx) — top-level client:
+  settings, theme, rail + panels, composer vs question card.
+- [`hooks/useTutor.js`](hooks/useTutor.js) — the tutor engine: question
+  lifecycle, idle-triggered audit scheduler (budget constants at the top),
+  answer check, hints/solution, mistake flags, progress history.
+- [`components/CanvasStage.jsx`](components/CanvasStage.jsx) — Excalidraw
+  wrapper: ink tracking, scribble-to-erase, gridlines, Intelligent
+  Contrast ink, colour wheel. Reports ink activity up via `onInk`.
+- [`components/QuestionCard.jsx`](components/QuestionCard.jsx),
+  [`StartComposer.jsx`](components/StartComposer.jsx),
+  [`Panels.jsx`](components/Panels.jsx), [`Rail.jsx`](components/Rail.jsx).
+- `lib/canvas/` — pure geometry: line clustering into "steps"
+  (`clustering.js`), scribble detection, OCR image builder (`ocrImage.js`),
+  canvas mistake marks (`marks.js`, tagged `customData.tutorMark`).
+- `lib/tutor/workReader.js` — reads the canvas as labelled steps, OCR
+  cached per step content key; only changed steps are OCR'd, batched
+  into one image.
+- `lib/math/answers.js` — free answer matching (LaTeX normalisation,
+  numeric/rounding, unordered sets, units) used before any grading call.
+- `lib/ai/` — provider routing (`config.js`), prompts + JSON schemas
+  (`prompts.js`), `runTask()` with model cascade; Gemini, OpenAI and
+  `mock` providers.
+- `lib/server/` — sealed answer-key tickets (AES-GCM), rate limiter,
+  `route()` helper.
+- API routes (`app/api/*`): `question` (reasoning), `ocr` (vision),
+  `audit` (reasoning), `check` (logic first, reasoning on miss),
+  `reveal` (no AI — hints/solution from the ticket).
+- **Providers**: `AI_PROVIDER` (default `gemini`) with per-tier overrides
+  `AI_REASONING_PROVIDER` / `AI_VISION_PROVIDER`. Production intent is
+  OpenAI for reasoning; Gemini is used while prototyping. Use
+  `AI_PROVIDER=mock` for UI work (no keys, no cost).
+- **Colours**: all tokens are CSS variables in
+  [`app/globals.css`](app/globals.css) (`:root` and
+  `:root[data-theme="dark"]`); component styles live in
+  [`components/ui.css`](components/ui.css). Don't hardcode greys,
+  borders or shadows.
+- **Dark mode + ink**: Excalidraw's `.theme--dark canvas` invert filter
+  is disabled so user-picked colours render literally. Only Intelligent
+  Contrast ink flips: new elements drawn while it's active have their id
+  recorded in `smartInkIds` (no `customData`, no `updateScene` during the
+  stroke — that collapses an in-progress freedraw to a point). An effect
+  on `isDark` flips those ids between `#1e1e1e` and `#ffffff`.
 
 ## Aesthetic standards
 
@@ -54,11 +65,11 @@ calm, modern, and considered.
 - Match the existing visual language: IBM Plex Sans + Mono, 14px / 16px
   type, 10–16px radii, soft shadows, the `#4F7FFF → #06B6D4` brand
   gradient for primary actions, monochrome rail icons.
-- Pull colours from the existing `LIGHT_THEME` / `DARK_THEME` token
-  objects in `app/page.js`. Don't hardcode greys, borders, or shadows.
+- Pull colours from the CSS variable tokens in `app/globals.css`. Don't
+  hardcode greys, borders, or shadows.
 - Animations are short (≤ 0.3s) and meaningful — never decorative. Reuse
-  `anim-slide-down`, `anim-fade-up`, `anim-correct`, `spinOnce` from the
-  global `<style jsx global>` block.
+  `anim-slide-down`, `anim-fade-up`, `anim-correct`, `spin` from
+  `app/globals.css`.
 - Both themes are first-class. Anything you build must look right in light
   AND dark; check both before reporting done.
 - Never expose half-built UI to the student. If a slot is incomplete or
@@ -78,19 +89,21 @@ call, apply these rules in order:
    vast majority of correct answers never touch the API at all. If a
    feature can be built without an AI call, build it that way.
 2. **Pick the cheapest model that works.** The existing pattern cascades
-   `gemini-3.1-flash-lite` → `gemini-2.0-flash` → `gemini-2.5-flash` and
-   stops at the first success. Keep that pattern for new calls.
+   models per tier (see `lib/ai/config.js`) and stops at the first
+   success. Add new calls as a task in `lib/ai/config.js` + `prompts.js`
+   and go through `runTask()`; never call a provider directly.
 3. **Cheap model first, expensive model only on miss.** When a check
    has two tiers (e.g. literal string match → AI tiebreaker), do the
    literal match in JS, only call the model if it fails. Never call the
    model first.
 4. **Tightly scoped prompts.** Strict JSON output. Small
-   `maxOutputTokens`. Explicit "stay silent unless flagged" instructions
-   so the model returns empty strings most of the time. See the
-   `full_audit` and `working_check` prompts for the tone.
-5. **No redundant calls.** OCR is the expensive step. Dedupe by cluster
-   signature, gate on `periodicStrokeCounterRef`, and skip when the
-   canvas hasn't changed enough. Do not re-OCR what we already have.
+   output budgets. Explicit "stay silent unless flagged" instructions
+   so the model returns empty strings most of the time. See the `audit`
+   prompt for the tone.
+5. **No redundant calls.** OCR is the expensive step. `WorkReader`
+   caches by step content key; the scheduler in `useTutor` gates on
+   idle time, new-stroke count, a minimum gap and a per-question cap,
+   and skips the audit when the transcribed text is unchanged.
 6. **Send the AI only what it needs.** Crop to the relevant cluster
    instead of the whole canvas. If you can hand the model a label
    (`Part 2`) and look the coordinates up client-side, do that instead
@@ -99,11 +112,13 @@ call, apply these rules in order:
    the API returns a part label; the client looks up the bounds, draws
    the red highlight and arrow into the canvas, and binds the
    dismissal. Never round-trip graphics through the API.
-8. **OCR sees pure black-on-white.** Every `exportToBlob` call goes
-   through `ocrSafeElements(...)` and forces `theme:"light"`,
-   `viewBackgroundColor:"#ffffff"`, `exportWithDarkMode:false`,
-   `gridModeEnabled:false`. Dark mode and gridlines are user-only
-   concerns — the model must not see them.
+8. **OCR sees pure black-on-white.** All OCR images come from
+   `lib/canvas/ocrImage.js`, which forces black strokes, a white light
+   background and no grid, then binarises. Dark mode and gridlines are
+   user-only concerns — the model must not see them.
+9. **Answer keys stay server-side.** The answer, hints and solution live
+   in the sealed ticket. Never send them to the client except via
+   `/api/reveal` (on request) or a correct `/api/check`.
 
 If a feature can be done with no API call, do it with none. If it can be
 done with one cheap call instead of three, do that.
@@ -111,10 +126,9 @@ done with one cheap call instead of three, do that.
 ## Things that have repeatedly bitten us
 
 - Excalidraw applies `filter: invert(93%) hue-rotate(180deg)` to
-  `<canvas>` when `.theme--dark`. Storing colours pre-inverted (e.g.
-  swapping `#1e1e1e` for `#ffffff` on dark toggle) results in dark-grey
-  strokes. Always store the natural, light-mode colour and let the
-  filter handle dark.
+  `<canvas>` when `.theme--dark`. We disable that filter; if it is ever
+  re-enabled, the Intelligent Contrast flip will produce dark-grey
+  strokes. Keep the two in sync.
 - `appState.scrollX` / `scrollY` are in **scene** coordinates;
   `zoom.value` converts to **screen** pixels. The gridlines overlay must
   use `(scrollX * zoom) % step` — using `scrollX % step` directly drifts
